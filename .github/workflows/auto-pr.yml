@@ -1,0 +1,89 @@
+name: Auto PR with Claude AI Review
+
+on:
+  push:
+    branches:
+      - develop  # triggers when code lands on develop
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  auto-pr-and-review:
+    runs-on: ubuntu-latest
+    steps:
+
+      # Step 1 — checkout the code
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Step 2 — create PR (skip if already exists)
+      - name: Create Auto PR
+        id: create-pr
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          existing=$(gh pr list --head develop --base release --json number --jq '.[0].number')
+          if [ -z "$existing" ]; then
+            PR_URL=$(gh pr create \
+              --head develop \
+              --base release \
+              --title "Auto-promote: develop → release" \
+              --body "Awaiting Claude AI review.")
+            echo "pr_number=$(echo $PR_URL | grep -o '[0-9]*$')" >> $GITHUB_OUTPUT
+          else
+            echo "pr_number=$existing" >> $GITHUB_OUTPUT
+          fi
+
+      # Step 3 — get the diff between branches
+      - name: Get Diff
+        id: get-diff
+        run: |
+          git fetch origin develop release
+          DIFF=$(git diff origin/release...origin/develop)
+          echo "diff<<EOF" >> $GITHUB_OUTPUT
+          echo "$DIFF" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      # Step 4 — send diff to Claude for review
+      - name: Claude AI Review
+        id: ai-review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          RESPONSE=$(curl -s https://api.anthropic.com/v1/messages \
+            -H "x-api-key: $ANTHROPIC_API_KEY" \
+            -H "anthropic-version: 2023-06-01" \
+            -H "content-type: application/json" \
+            -d "{\"model\":\"claude-sonnet-4-20250514\",\"max_tokens\":1000,\"messages\":[{\"role\":\"user\",\"content\":\"Review this git diff. Respond JSON only: {approved:true/false,summary:string,issues:string}\n\n${{ steps.get-diff.outputs.diff }}\"}]}")
+          echo "approved=$(echo $RESPONSE | jq -r '.content[0].text' | jq -r '.approved')" >> $GITHUB_OUTPUT
+          echo "summary=$(echo $RESPONSE | jq -r '.content[0].text' | jq -r '.summary')" >> $GITHUB_OUTPUT
+
+      # Step 5 — post Claude's review as PR comment
+      - name: Post Review Comment
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          gh pr comment ${{ steps.create-pr.outputs.pr_number }} \
+            --body "### Claude AI Review **Summary:** ${{ steps.ai-review.outputs.summary }}"
+
+      # Step 6 — approve and auto-merge if Claude approves
+      - name: Approve and Merge
+        if: steps.ai-review.outputs.approved == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          gh pr review ${{ steps.create-pr.outputs.pr_number }} --approve
+          gh pr merge ${{ steps.create-pr.outputs.pr_number }} --auto --merge
+
+      # Step 7 — block merge if Claude rejects
+      - name: Block if Rejected
+        if: steps.ai-review.outputs.approved == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          gh pr review ${{ steps.create-pr.outputs.pr_number }} \
+            --request-changes \
+            --body "Claude found issues. Please fix before merging."
